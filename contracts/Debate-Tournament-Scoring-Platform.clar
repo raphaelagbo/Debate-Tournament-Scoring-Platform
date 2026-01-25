@@ -9,8 +9,12 @@
 (define-constant err-invalid-round (err u107))
 (define-constant err-debate-already-scored (err u108))
 (define-constant err-participant-not-found (err u109))
+(define-constant err-appeal-already-exists (err u110))
+(define-constant err-appeal-not-found (err u111))
+(define-constant err-appeal-already-resolved (err u112))
 
 (define-data-var tournament-counter uint u0)
+(define-data-var appeal-counter uint u0)
 (define-data-var debate-counter uint u0)
 
 (define-map tournaments
@@ -69,6 +73,22 @@
     scoring-system: (string-ascii 16)
   })
 
+(define-map appeals
+  uint
+  {
+    debate-id: uint,
+    appellant: principal,
+    reason: (string-ascii 256),
+    status: (string-ascii 16),
+    created-at: uint,
+    resolved-at: uint,
+    resolution: (string-ascii 64)
+  })
+
+(define-map debate-appeals
+  uint
+  uint)
+
 (define-read-only (get-tournament (tournament-id uint))
   (map-get? tournaments tournament-id))
 
@@ -83,6 +103,15 @@
 
 (define-read-only (get-tournament-settings (tournament-id uint))
   (map-get? tournament-settings tournament-id))
+
+(define-read-only (get-appeal (appeal-id uint))
+  (map-get? appeals appeal-id))
+
+(define-read-only (get-debate-appeal (debate-id uint))
+  (map-get? debate-appeals debate-id))
+
+(define-read-only (get-appeal-counter)
+  (var-get appeal-counter))
 
 (define-read-only (get-tournament-counter)
   (var-get tournament-counter))
@@ -336,4 +365,96 @@
                             u0)
       })
       none)))
+
+(define-public (submit-appeal
+  (debate-id uint)
+  (reason (string-ascii 256)))
+  (let
+    ((debate (unwrap! (map-get? debates debate-id) err-debate-not-found))
+     (tournament-id (get tournament-id debate))
+     (tournament (unwrap! (map-get? tournaments tournament-id) err-not-found))
+     (appeal-id (+ (var-get appeal-counter) u1))
+     (existing-appeal (map-get? debate-appeals debate-id)))
+    (asserts! (is-eq (get status debate) "completed") err-debate-not-found)
+    (asserts! (is-eq (get status tournament) "active") err-tournament-not-active)
+    (asserts! (or (is-eq tx-sender (get participant-a debate)) (is-eq tx-sender (get participant-b debate))) err-unauthorized)
+    (asserts! (is-none existing-appeal) err-appeal-already-exists)
+    (map-set appeals appeal-id
+      {
+        debate-id: debate-id,
+        appellant: tx-sender,
+        reason: reason,
+        status: "pending",
+        created-at: stacks-block-height,
+        resolved-at: u0,
+        resolution: ""
+      })
+    (map-set debate-appeals debate-id appeal-id)
+    (var-set appeal-counter appeal-id)
+    (ok appeal-id)))
+
+(define-public (resolve-appeal
+  (appeal-id uint)
+  (approved bool)
+  (resolution (string-ascii 64)))
+  (let
+    ((appeal (unwrap! (map-get? appeals appeal-id) err-appeal-not-found))
+     (debate (unwrap! (map-get? debates (get debate-id appeal)) err-debate-not-found))
+     (tournament-id (get tournament-id debate))
+     (tournament (unwrap! (map-get? tournaments tournament-id) err-not-found)))
+    (asserts! (is-eq (get organizer tournament) tx-sender) err-owner-only)
+    (asserts! (is-eq (get status appeal) "pending") err-appeal-already-resolved)
+    (map-set appeals appeal-id
+      (merge appeal {
+        status: (if approved "approved" "rejected"),
+        resolved-at: stacks-block-height,
+        resolution: resolution
+      }))
+    (ok true)))
+
+(define-public (overturn-debate
+  (appeal-id uint)
+  (new-score-a uint)
+  (new-score-b uint))
+  (let
+    ((appeal (unwrap! (map-get? appeals appeal-id) err-appeal-not-found))
+     (debate-id (get debate-id appeal))
+     (debate (unwrap! (map-get? debates debate-id) err-debate-not-found))
+     (tournament-id (get tournament-id debate))
+     (tournament (unwrap! (map-get? tournaments tournament-id) err-not-found))
+     (settings (unwrap! (map-get? tournament-settings tournament-id) err-not-found))
+     (old-score-a (get score-a debate))
+     (old-score-b (get score-b debate))
+     (participant-a (get participant-a debate))
+     (participant-b (get participant-b debate))
+     (participant-a-data (unwrap! (map-get? tournament-participants { tournament-id: tournament-id, participant: participant-a }) err-participant-not-found))
+     (participant-b-data (unwrap! (map-get? tournament-participants { tournament-id: tournament-id, participant: participant-b }) err-participant-not-found))
+     (old-winner (get winner debate))
+     (new-winner (if (> new-score-a new-score-b) participant-a participant-b)))
+    (asserts! (is-eq (get organizer tournament) tx-sender) err-owner-only)
+    (asserts! (is-eq (get status appeal) "approved") err-appeal-not-found)
+    (asserts! (and (>= new-score-a (get min-score settings)) (<= new-score-a (get max-score settings))) err-invalid-score)
+    (asserts! (and (>= new-score-b (get min-score settings)) (<= new-score-b (get max-score settings))) err-invalid-score)
+    (map-set debates debate-id
+      (merge debate {
+        score-a: new-score-a,
+        score-b: new-score-b,
+        winner: (some new-winner),
+        status: "overturned"
+      }))
+    (map-set tournament-participants
+      { tournament-id: tournament-id, participant: participant-a }
+      (merge participant-a-data {
+        total-score: (+ (- (get total-score participant-a-data) old-score-a) new-score-a),
+        debates-won: (+ (- (get debates-won participant-a-data) (if (is-eq (unwrap-panic old-winner) participant-a) u1 u0)) (if (is-eq new-winner participant-a) u1 u0)),
+        debates-lost: (+ (- (get debates-lost participant-a-data) (if (is-eq (unwrap-panic old-winner) participant-b) u1 u0)) (if (is-eq new-winner participant-b) u1 u0))
+      }))
+    (map-set tournament-participants
+      { tournament-id: tournament-id, participant: participant-b }
+      (merge participant-b-data {
+        total-score: (+ (- (get total-score participant-b-data) old-score-b) new-score-b),
+        debates-won: (+ (- (get debates-won participant-b-data) (if (is-eq (unwrap-panic old-winner) participant-b) u1 u0)) (if (is-eq new-winner participant-b) u1 u0)),
+        debates-lost: (+ (- (get debates-lost participant-b-data) (if (is-eq (unwrap-panic old-winner) participant-a) u1 u0)) (if (is-eq new-winner participant-a) u1 u0))
+      }))
+    (ok true)))
 
